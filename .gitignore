@@ -1,0 +1,40 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+.clang_complete
+.gcc-flags.json
+
+# Build artifacts
+build/
+dist/
+*.bin
+*.elf
+*.map
+
+# Node test dependencies
+node_modules/
+package-lock.json
+.package-lock.json
+
+# Local editor and OS files
+.DS_Store
+*.swp
+.vscode/
+.idea/
+
+# Local agent/process files
+AGENTS.md
+.agents/
+.codex/
+
+# Local secrets and generated auth material
+LOCAL_SECRETS.md
+*.pem
+*.key
+*.crt
+*.csr
+*.srl
+test/.auth/
+test/tmp/
+test/tmp-*/

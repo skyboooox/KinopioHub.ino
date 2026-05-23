@@ -1,0 +1,17 @@
+{
+  "name": "kinopiohub-interop-test",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node ./interop-installed.mjs",
+    "test:esp32": "KINOPIO_REQUIRE_ESP32=1 node ./interop-installed.mjs",
+    "test:perf": "KINOPIO_REQUIRE_ESP32=1 node ./performance-installed.mjs"
+  },
+  "description": "Root-level JS interop checks for KinopioHub.ino",
+  "license": "GPL-3.0-or-later",
+  "dependencies": {
+    "@nats-io/nkeys": "^2.0.3",
+    "kinopio-hub": "^2.1.0"
+  }
+}
