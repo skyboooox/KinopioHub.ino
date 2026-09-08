@@ -1,7 +1,7 @@
 {
   "name": "KinopioHub",
-  "version": "0.1.0",
-  "description": "ESP32 Arduino client for KinopioHub and NATS Core",
+  "version": "3.0.0",
+  "description": "RAM-only KinopioHub cloud variables for ESP32 Arduino using NATS Core",
   "keywords": [
     "esp32",
     "arduino",
@@ -17,5 +17,19 @@
   ],
   "build": {
     "srcDir": "src"
+  },
+  "dependencies": {
+    "bblanchon/ArduinoJson": "7.4.2"
+  },
+  "export": {
+    "include": [
+      "src",
+      "examples",
+      "README.md",
+      "README_CN.md",
+      "LICENSE",
+      "library.json",
+      "library.properties"
+    ]
   }
 }

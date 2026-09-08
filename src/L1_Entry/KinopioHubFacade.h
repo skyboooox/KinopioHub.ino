@@ -1,6 +1,0 @@
-#ifndef KINOPIO_L1_ENTRY_KINOPIOHUBFACADE_H
-#define KINOPIO_L1_ENTRY_KINOPIOHUBFACADE_H
-
-#include "../KinopioHub.h"
-
-#endif
