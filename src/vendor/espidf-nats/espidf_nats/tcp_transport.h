@@ -30,7 +30,7 @@
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
-#ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) && !defined(NATS_DISABLE_CERTIFICATE_BUNDLE)
 #include <esp_crt_bundle.h>
 #endif
 #include <freertos/FreeRTOS.h>
@@ -616,6 +616,13 @@ public:
             return true;  // TLS not enabled, nothing to do
         }
 
+#ifdef NATS_DISABLE_CERTIFICATE_BUNDLE
+        if (tls_config.crt_bundle_attach != NULL) {
+            last_error = NATS_ERR_INVALID_ARG;
+            return false;
+        }
+#endif
+
         ESP_LOGI(TAG, "Upgrading connection to TLS on socket %d (using mbedtls)...", sockfd);
 
         int ret;
@@ -663,7 +670,7 @@ public:
 
         // Parse CA certificate or use certificate bundle
         bool ca_configured = false;
-#ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) && !defined(NATS_DISABLE_CERTIFICATE_BUNDLE)
         if (tls_config.crt_bundle_attach != NULL) {
             // Use ESP-IDF certificate bundle
             esp_crt_bundle_attach(mbedtls_conf);

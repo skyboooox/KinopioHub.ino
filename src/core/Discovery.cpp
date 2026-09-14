@@ -109,7 +109,7 @@ std::string Discovery::poll(bool connected) {
   if (deserializeJson(d, raw))
     return "";
   auto p = d["payload"];
-  if (p["domain"] != domain_ || p["protocol"] != 1 || p["kind"] != "hint" ||
+  if (p["domain"] != domain_ || p["protocol"] != protocol::PROTOCOL || p["kind"] != "hint" ||
       !verified(raw, d.as<JsonVariantConst>(), key_))
     return "";
   unsigned port = p["port"] | 0u;
@@ -128,17 +128,18 @@ std::string Discovery::poll(bool connected) {
            (unsigned long)esp_random(), (unsigned long)esp_random());
   JsonDocument request;
   auto q = request["payload"].to<JsonObject>();
-  q["protocol"] = 1;
+  q["protocol"] = protocol::PROTOCOL;
   q["domain"] = domain_;
   q["kind"] = "discover";
   q["challenge"] = challenge;
   request["signature"] = hash(protocol::json(q), key_);
+  NetworkClient tcpClient;
   HTTPClient http;
   http.setConnectTimeout(500);
   http.setTimeout(500);
   std::string url = "http://" + std::string(address.toString().c_str()) + ":" +
                     std::to_string(port) + "/kinopio-mesh/v1";
-  if (!http.begin(url.c_str()))
+  if (!http.begin(tcpClient, url.c_str()))
     return "";
   http.addHeader("Content-Type", "application/json");
   std::string body = protocol::json(request.as<JsonVariantConst>());
@@ -153,7 +154,7 @@ std::string Discovery::poll(bool connected) {
   if (deserializeJson(reply, response))
     return "";
   auto rp = reply["payload"];
-  if (rp["protocol"] != 1 || rp["domain"] != domain_ ||
+  if (rp["protocol"] != protocol::PROTOCOL || rp["domain"] != domain_ ||
       rp["kind"] != "discovery" || rp["challenge"] != challenge ||
       rp["member"]["id"] != peer ||
       !verified(std::string(response.c_str(), response.length()),

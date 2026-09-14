@@ -8,6 +8,7 @@ The upstream `include/` tree is bundled here, with its MIT `LICENSE`, to support
 
 Local changes in the bundled transport/client headers:
 
+- `begin_flush()` / `flush_complete()` expose nonblocking PING receipts based on monotonically counted PONGs plus older outstanding PINGs. The adapter binds receipts to a connection lifetime; SDK loop authentication, subscription readiness, state publication and message drain poll them without synchronous waits. Unsolicited PONGs do not decrement below zero. `max_payload()` exposes the INFO-advertised payload bound.
 - `flush()` waits for all outstanding PONG responses, including its own. The upstream comparison against the old outstanding count could return after an older heartbeat PONG before the new flush PING had been processed. Calls are serialized by the adapter and recursive flush from callbacks is rejected.
 - Flush includes PING transmission in its deadline, reports an explicit timeout, and yields periodically rather than sleeping after every frame. TCP/TLS readiness includes decrypted bytes buffered by mbedTLS or esp-tls, so a PONG behind another frame in a TLS record is not stranded.
 - Oversized MSG/HMSG frames disconnect instead of leaving unread payload bytes to be parsed as control lines.
@@ -24,3 +25,5 @@ Local changes in the bundled transport/client headers:
 The upstream ArduinoNATS alternative (https://github.com/isobit/arduino-nats, commit `4a0f6b4afec05bf6f60812ebd2a62f816dfed1ca`, 2018-07-23) lacks a flush barrier and the newer bounded parsing/reliability fixes; it was not selected.
 
 The pinned Arduino3.3.9 prebuilt ESP32 SDK has `CONFIG_MBEDTLS_HAVE_TIME_DATE` disabled. KinopioHub supplies a native mbedTLS verification callback which adds expiry/not-yet-valid flags using the already parsed certificate dates and libc UTC clock, without clearing chain or hostname errors. TLS requires the application to set the system clock (otherwise `CLOCK_REQUIRED`); the SDK does not configure SNTP or alter global time.
+
+The adapter defines `NATS_DISABLE_CERTIFICATE_BUNDLE` because its TLS API accepts explicit PEM trust roots only. The TCP transport omits the ESP-IDF bundle include and attachment branch under this local guard and rejects any bundle configuration before TLS allocation. Explicit CA parsing, required chain and hostname verification, and the native date callback are unchanged; ESP-IDF configuration is not altered.

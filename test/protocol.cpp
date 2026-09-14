@@ -1,9 +1,17 @@
 #include "../src/core/Protocol.h"
+#include "name-vectors.h"
 #include <cassert>
 #include <cmath>
 #include <iostream>
 using namespace kinopio::protocol;
 int main() {
+  assert(PROTOCOL == 4);
+  for (const auto &row : nameVectors) {
+    assert(name(row.first));
+    assert(token(row.first) == row.second);
+  }
+  for (const std::string &invalid : {"\xc0\x80", "\x80", "\xc2", "\xe0\x80\x80", "\xed\xb0\x80", "\xf4\x90\x80\x80", "\xf0\x9f\x98", "\x7f", "\x1f"})
+    assert(!name(invalid));
   assert(name("中文 name"));
   assert(!name(""));
   assert(!name(std::string("a\0b", 3)));
@@ -65,14 +73,5 @@ int main() {
   assert(a["a"]["b"].as<double>() == 2.3456789012345678);
   assert(parse(a, R"({"a":{"b":2.3456789012345678},"a":1.2345678901234567})"));
   assert(a["a"].as<double>() == 1.2345678901234567);
-  JsonDocument report, clean;
-  report["instanceId"] = "peer";
-  report["connection"] = "connected";
-  report["variables"] = 1;
-  report["ignored"] = 2;
-  assert(status(report.as<JsonVariantConst>(), "peer", clean));
-  assert(clean["ignored"].isUnbound());
-  report["variables"] = -1;
-  assert(!status(report.as<JsonVariantConst>(), "peer", clean));
   std::cout << "Protocol checks passed\n";
 }

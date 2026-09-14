@@ -1,7 +1,7 @@
 {
   "name": "KinopioHub",
   "version": "3.0.0",
-  "description": "RAM-only KinopioHub cloud variables for ESP32 Arduino using NATS Core",
+  "description": "KinopioHub RAM variables, events and request/reply for ESP32 Arduino using NATS Core",
   "keywords": [
     "esp32",
     "arduino",

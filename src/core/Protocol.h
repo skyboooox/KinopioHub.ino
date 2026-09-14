@@ -3,10 +3,9 @@
 #include <string>
 namespace kinopio {
 namespace protocol {
+static constexpr unsigned PROTOCOL = 4;
 bool parse(JsonDocument &document, const std::string &text,
            unsigned depth = 36);
-bool status(JsonVariantConst input, const std::string &id,
-            JsonDocument &output);
 bool name(const std::string &s);
 bool value(JsonVariantConst v, size_t maxBytes);
 bool equal(JsonVariantConst a, JsonVariantConst b);

@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 const source = readFileSync(new URL('../src/vendor/espidf-nats/espidf_nats/nats_client.h', import.meta.url), 'utf8');
 const method = source.slice(source.indexOf('        bool flush(unsigned long'), source.indexOf('        void drain(unsigned long'));
+const receipts = source.slice(source.indexOf('        uint64_t begin_flush()'), source.indexOf('        bool flush(unsigned long'));
 const test = `
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <sys/select.h>
 using SemaphoreHandle_t = void*;
@@ -30,13 +32,15 @@ struct FakeTransport {
 };
 struct Client {
   bool connected=true;
+  uint64_t received_pongs=0;
   int last_error_code=0, outstanding_pings=1, sockfd=-1;
   void *state_mutex=nullptr,*recv_mutex=nullptr,*tls=nullptr;
   struct {bool enabled=false;} tls_config;
   FakeTransport* transport;
   bool drop=false;
   void send(const char*){}
-  void recv(){if(transport->backlog>0){--transport->backlog; ++clockMs; return;} ++transport->event; --outstanding_pings; if(drop) connected=false;}
+  void recv(){if(transport->backlog>0){--transport->backlog; ++clockMs; return;} ++transport->event; --outstanding_pings; ++received_pongs; if(drop) connected=false;}
+${receipts}
 ${method}
 };
 int main() {
@@ -50,7 +54,15 @@ int main() {
   clockMs=0; io.event=0; c.outstanding_pings=1; c.drop=true;
   assert(!c.flush(1000));
   c.connected=false; assert(!c.flush(1000));
-  puts("PASS: older PONG cannot complete flush; timeout and disconnect fail");
+  c.connected=true;c.drop=false;c.outstanding_pings=1;c.received_pongs=50;
+  const auto receipt=c.begin_flush();assert(receipt==52);
+  assert(!c.flush_complete(receipt));
+  --c.outstanding_pings;++c.received_pongs;
+  assert(!c.flush_complete(receipt));
+  --c.outstanding_pings;++c.received_pongs;
+  assert(c.flush_complete(receipt));
+  c.connected=false;assert(!c.flush_complete(receipt));
+  puts("PASS: nonblocking receipts and older PONG cannot complete flush; timeout and disconnect fail");
 }
 `;
 const dir = mkdtempSync(join(tmpdir(), 'kinopio-flush-'));

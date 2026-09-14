@@ -7,6 +7,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <set>
+#include <map>
+#include <algorithm>
 #include <utility>
 
 #include <ctime>
@@ -37,6 +39,8 @@ int certificateDates(void*, mbedtls_x509_crt* certificate, int, uint32_t* flags)
 }
 }
 #define NATS_CERT_VERIFY_CALLBACK certificateDates
+// This adapter accepts explicit PEM trust roots only.
+#define NATS_DISABLE_CERTIFICATE_BUNDLE
 
 #include "../vendor/espidf-nats/espidf_nats/config.h"
 #undef NATS_MAX_ARGV
@@ -95,6 +99,9 @@ struct NatsTransport::Impl {
   bool inCallback = false;
   bool flushing = false;
   bool verified = false;
+  uint64_t verification = 0;
+  uint32_t verificationStarted = 0;
+  std::map<int, MessageHandler> messages;
   static Impl* dispatching;
   static uint64_t dispatchGeneration;
 
@@ -111,6 +118,17 @@ struct NatsTransport::Impl {
   static void receive(NATS::msg message) {
     Impl* self = dispatching;
     if (!self || self->generation != dispatchGeneration || !self->handler || message.size < 0 || static_cast<size_t>(message.size) > self->config.maxPayload) return;
+    auto found = self->messages.find(message.sid);
+    if (found != self->messages.end()) {
+      auto callback = found->second;
+      self->inCallback = true;
+      callback(message.subject ? message.subject : "",
+               std::string(message.data ? message.data : "", message.size),
+               message.reply ? message.reply : "",
+               std::string(message.headers ? message.headers : "", message.header_size));
+      self->inCallback = false;
+      return;
+    }
     // Copy the callable so close()/begin() from a watcher cannot destroy it.
     Handler callback = self->handler;
     self->inCallback = true;
@@ -166,6 +184,7 @@ void NatsTransport::loop() {
   if (WiFi.status() != WL_CONNECTED) {
     if (impl_->client->connected) impl_->client->disconnect();
     impl_->verified = false;
+    impl_->verification = 0;
     return;
   }
   // A callback may close or replace the client; retain this call's client until
@@ -180,20 +199,22 @@ void NatsTransport::loop() {
   if (impl_->generation == generation) {
     if (!client->connected || !client->get_transport()->is_connected()) {
       impl_->verified = false;
+      impl_->verification = 0;
       impl_->error = impl_->nativeError();
       client->disconnect();
     }
     if (client->connected && !impl_->verified) {
-      // INFO alone is not authentication success. PONG confirms CONNECT.
-      const bool verified = client->flush(3000);
-      if (impl_->generation == generation) {
-        impl_->verified = verified;
-        if (!verified) {
-          impl_->error = impl_->nativeError();
-          client->disconnect();
-        } else {
-          impl_->error.clear();
-        }
+      if (!impl_->verification) {
+        impl_->verification = client->begin_flush();
+        impl_->verificationStarted = millis();
+      } else if (client->flush_complete(impl_->verification)) {
+        impl_->verified = true;
+        impl_->verification = 0;
+        impl_->error.clear();
+      } else if (uint32_t(millis() - impl_->verificationStarted) >= 3000) {
+        impl_->error = "Authentication PONG timed out";
+        impl_->verification = 0;
+        client->disconnect();
       }
     }
   }
@@ -228,6 +249,20 @@ bool NatsTransport::subscribe(const std::string& subject) {
   return true;
 }
 
+int NatsTransport::subscribeMessage(const std::string& subject, MessageHandler handler) {
+  if (!connected() || !validSubject(subject, false) || !handler) return -1;
+  int sid = impl_->client->subscribe(subject.c_str(), Impl::receive);
+  if (sid >= 0) impl_->messages.emplace(sid, std::move(handler));
+  return sid;
+}
+void NatsTransport::unsubscribe(int sid) {
+  if (impl_->client && impl_->messages.erase(sid)) impl_->client->unsubscribe(sid);
+}
+uint64_t NatsTransport::beginFlush() { return connected() ? impl_->client->begin_flush() : 0; }
+bool NatsTransport::flushComplete(uint64_t receipt) const { return connected() && impl_->client->flush_complete(receipt); }
+uint64_t NatsTransport::generation() const { return impl_->generation; }
+size_t NatsTransport::maxPayload() const { return impl_->client ? std::min(impl_->config.maxPayload, impl_->client->max_payload()) : 0; }
+
 bool NatsTransport::flush(uint32_t timeoutMs) {
   if (!connected() || impl_->inCallback || impl_->flushing || !timeoutMs) return false;
   impl_->flushing = true;
@@ -251,6 +286,8 @@ void NatsTransport::end() {
   if (impl_->client) impl_->client->disconnect();
   impl_->client.reset();
   impl_->subscriptions.clear();
+  impl_->messages.clear();
+  impl_->verification = 0;
   impl_->handler = nullptr;
   impl_->verified = false;
 }

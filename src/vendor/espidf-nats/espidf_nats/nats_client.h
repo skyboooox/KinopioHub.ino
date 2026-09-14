@@ -102,6 +102,7 @@ class NATS {
         NATSUtil::MillisTimer reconnect_timer;
 
         int outstanding_pings;
+        uint64_t received_pongs = 0;
         int reconnect_attempts;
         unsigned long last_reconnect_attempt;
 
@@ -1733,7 +1734,7 @@ class NATS {
             }
             else if (strcmp(argv[0], NATS_CTRL_PONG) == 0) {
                 if (state_mutex != NULL) xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
-                outstanding_pings--;
+                if (outstanding_pings > 0) { --outstanding_pings; ++received_pongs; }
                 if (state_mutex != NULL) xSemaphoreGiveRecursive(state_mutex);
             }
             // INFO is handled before strtok (see above) to preserve JSON integrity
@@ -3978,6 +3979,25 @@ class NATS {
 
         const char* last_error_string() const {
             return error_string(last_error_code);
+        }
+
+        // A receipt includes every older outstanding PING. Poll on the same
+        // connection only; an older PONG cannot acknowledge this new write.
+        size_t max_payload() const { return server_max_payload; }
+        uint64_t begin_flush() {
+            if (!connected) return 0;
+            xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
+            ++outstanding_pings;
+            const uint64_t receipt = received_pongs + outstanding_pings;
+            xSemaphoreGiveRecursive(state_mutex);
+            send(NATS_CTRL_PING);
+            return connected ? receipt : 0;
+        }
+        bool flush_complete(uint64_t receipt) {
+            xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
+            const bool done = connected && receipt && received_pongs >= receipt;
+            xSemaphoreGiveRecursive(state_mutex);
+            return done;
         }
 
         bool flush(unsigned long timeout_ms = 5000) {

@@ -21,6 +21,7 @@ struct TransportConfig {
 class NatsTransport {
  public:
   using Handler = std::function<void(const std::string&, const std::string&, const std::string&)>;
+  using MessageHandler = std::function<void(const std::string&, const std::string&, const std::string&, const std::string&)>;
   NatsTransport();
   ~NatsTransport();
   NatsTransport(const NatsTransport&) = delete;
@@ -30,6 +31,12 @@ class NatsTransport {
   bool connected() const;
   bool publish(const std::string& subject, const std::string& payload, const std::string& reply = "");
   bool subscribe(const std::string& subject);
+  int subscribeMessage(const std::string& subject, MessageHandler handler);
+  void unsubscribe(int sid);
+  uint64_t beginFlush();
+  bool flushComplete(uint64_t receipt) const;
+  uint64_t generation() const;
+  size_t maxPayload() const;
   bool flush(uint32_t timeoutMs = 5000);
   void end();
   std::string lastError() const;

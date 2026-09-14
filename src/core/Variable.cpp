@@ -26,6 +26,32 @@ JsonDocument Variable::value() const {
     d.set(r->data["value"]);
   return d;
 }
+JsonDocument Variable::get(JsonVariantConst fallback) const {
+  auto r = valid() ? hub_->record(*this) : nullptr;
+  JsonDocument d;
+  if (r && r->data["deleted"] != true) d.set(r->data["value"]);
+  else protocol::parse(d, protocol::json(fallback), 33);
+  return d;
+}
+size_t Variable::watchValue(std::function<void(JsonVariantConst)> callback) {
+  if (!callback) return 0;
+  return watch([callback](const Variable& variable) {
+    auto snapshot=variable.value(); callback(snapshot.as<JsonVariantConst>());
+  });
+}
+bool Variable::publish(JsonVariantConst value) {
+  return valid() && hub_->messaging_ && hub_->messaging_->publish(name_,value);
+}
+Subscription Variable::subscribe(MessageHandler handler) {
+  return valid() && hub_->messaging_ ? hub_->messaging_->subscribe(name_,std::move(handler),{}) : Subscription();
+}
+Subscription Variable::handle(AutoHandler handler) {
+  return valid() && hub_->messaging_ ? hub_->messaging_->subscribe(name_,{},std::move(handler)) : Subscription();
+}
+Request Variable::request(JsonVariantConst value,ReplyHandler callback,const RequestOptions& options) {
+  if(valid() && hub_->messaging_)return hub_->messaging_->request(name_,value,std::move(callback),options);
+  if(callback){JsonDocument empty;callback(empty.as<JsonVariantConst>(),"CLOSED");}return Request();
+}
 bool Variable::exists() const {
   auto r = valid() ? hub_->record(*this) : nullptr;
   return r && r->data["deleted"] != true;
@@ -43,7 +69,7 @@ std::string Variable::versionWriter() const {
   return r ? r->data["version"]["writer"].as<std::string>() : "";
 }
 size_t Variable::watch(std::function<void(const Variable &)> fn) {
-  if (!valid() || !fn || !protocol::name(scope_) || !protocol::name(name_))
+  if (!valid() || !fn || !protocol::name(name_))
     return 0;
   size_t count = 0;
   for (const auto &row : hub_->watches_)

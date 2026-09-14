@@ -3,6 +3,7 @@
 #include "core/Protocol.h"
 #include <Arduino.h>
 #include <algorithm>
+#include <utility>
 #include <ctime>
 #include <esp_system.h>
 namespace kinopio {
@@ -13,47 +14,77 @@ static std::string randomId() {
            (unsigned long)esp_random());
   return s;
 }
-Variable::Variable(Hub *h, std::string s, std::string n)
-    : hub_(h), scope_(s), name_(n) {
-  if (h)
-    lifetime_ = h->lifetime_;
-}
-Scope::Scope(Hub *h, std::string n) : hub_(h), name_(n) {
+Variable::Variable(Hub *h, std::string n)
+    : hub_(h), name_(n) {
   if (h)
     lifetime_ = h->lifetime_;
 }
 Hub::Hub() {}
+Hub::Hub(const std::string &namespaceName)
+    : namespace_(namespaceName), namespaceInitialized_(true) {}
+const std::string &Hub::namespaceName() const {
+  // Global Hub objects must not consume entropy during static initialization.
+  // Normal first access occurs in setup()/begin(), after Wi-Fi is started.
+  if (!namespaceInitialized_) {
+    uint8_t bytes[16];
+    esp_fill_random(bytes, sizeof(bytes));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const auto hex = protocol::token(std::string(reinterpret_cast<char *>(bytes), sizeof(bytes)));
+    namespace_ = hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4) +
+                 "-" + hex.substr(16, 4) + "-" + hex.substr(20);
+    namespaceInitialized_ = true;
+  }
+  return namespace_;
+}
+Variable Hub::var(const std::string &name) {
+  if (!protocol::name(name)) {
+    error_ = "INVALID_NAME";
+    return Variable();
+  }
+  if (!references_.count(name) && references_.size() >= config_.maxVariables) {
+    error_ = "MEMORY_FULL"; return Variable();
+  }
+  references_.insert(name);
+  return Variable(this, name);
+}
 Hub::~Hub() { close(); }
 bool Hub::begin(const Config &c) {
   close();
   config_ = c;
+  draining_ = false;
+  references_.clear();
   server_.clear();
-  sent_ = received_ = sentBytes_ = receivedBytes_ = reconnects_ = lastHealth_ =
+  lastHealth_ =
       lastSync_ = 0;
   error_.clear();
   transportError_.clear();
   records_.clear();
-  reports_.clear();
   syncRequests_.clear();
   memory_ = 0;
   allocator_.limit(c.maxMemoryBytes);
   clock_ = "0";
   id_ = randomId();
   started_ = millis();
-  everConnected_ = false;
   paused_ = false;
-  if (!protocol::name(c.namespaceName) || !protocol::name(c.name) ||
+  if (!protocol::name(namespaceName()) ||
       c.group.empty() || !c.maxVariables || !c.maxMemoryBytes ||
       !c.maxValueBytes || c.maxValueBytes > 65536 ||
       c.maxMessageBytes > 16384 || c.maxMessageBytes < c.maxValueBytes + 1024 ||
-      !c.maxInstances || !c.healthInterval || c.healthInterval > 2147483647 ||
+      !c.healthInterval || c.healthInterval > 2147483647 ||
+      !c.messaging.subscriptions || c.messaging.subscriptions > 16 ||
+      !c.messaging.requests || c.messaging.requests > 4 ||
+      !c.messaging.pendingMessages || c.messaging.pendingMessages > 32 ||
+      !c.messaging.pendingBytes || c.messaging.pendingBytes > 32768 ||
+      !c.messaging.payloadBytes || c.messaging.payloadBytes > 8192 ||
       !c.peerTimeout || c.syncInterval < c.peerTimeout ||
       c.syncInterval > 2147483647) {
     error_ = "INVALID_OPTIONS";
     return false;
   }
-  base_ = "kh.v3." + protocol::token(c.namespaceName);
+  base_ = "_sys.v4." + protocol::token(namespaceName());
   open_ = true;
+  messaging_ = std::make_shared<Messaging>(transport_, namespaceName(), c.messaging);
   if (c.server.empty()) {
     discovery_.reset(new Discovery(c));
     return true;
@@ -106,6 +137,9 @@ bool Hub::connectTo(const std::string &url) {
   t.token = config_.token;
   t.caCertificate = config_.caCertificate;
   t.maxPayload = config_.maxMessageBytes;
+  if (messaging_) messaging_->disconnected();
+  stateReceipt_ = subscriptionReceipt_ = 0;
+  stateSent_.clear();
   transport_.end();
   wasConnected_ = false;
   snapshots_.clear();
@@ -119,6 +153,12 @@ bool Hub::connectTo(const std::string &url) {
 }
 void Hub::close() {
   ++generation_;
+  auto messages = messaging_;
+  if (messages) messages->close();
+  stateReceipt_ = subscriptionReceipt_ = 0;
+  stateSent_.clear();
+  if (drainHandler_) { auto callback = std::exchange(drainHandler_, {}); callback("CLOSED"); }
+  draining_ = false;
   transport_.end();
   watches_.clear();
   snapshots_.clear();
@@ -127,6 +167,9 @@ void Hub::close() {
   wasConnected_ = false;
 }
 void Hub::disconnect() {
+  if (messaging_) messaging_->disconnected();
+  stateReceipt_ = subscriptionReceipt_ = 0;
+  stateSent_.clear();
   paused_ = true;
   snapshots_.clear();
   transport_.end();
@@ -140,14 +183,14 @@ void Hub::reconnect() {
     connectTo(server_);
 }
 std::string Hub::key(const Variable &v) const {
-  return protocol::token(v.scope_) + "." + protocol::token(v.name_);
+  return protocol::token(v.name_);
 }
 const Hub::Record *Hub::record(const Variable &v) const {
   auto i = records_.find(key(v));
   return i == records_.end() ? nullptr : &i->second;
 }
-void Hub::emit(const std::string &s, const std::string &n) {
-  Variable v(this, s, n);
+void Hub::emit(const std::string &n) {
+  Variable v(this, n);
   auto i = watches_.find(key(v));
   if (i == watches_.end())
     return;
@@ -160,12 +203,12 @@ void Hub::emit(const std::string &s, const std::string &n) {
   }
 }
 bool Hub::write(const Variable &v, JsonVariantConst value, bool deleted) {
+  if (draining_) { error_ = "DRAINING"; return false; }
   if (!open_) {
     error_ = "CLOSED";
     return false;
   }
   JsonDocument d;
-  d["scope"] = v.scope_;
   d["name"] = v.name_;
   d["version"]["counter"] = protocol::increment(clock_);
   d["version"]["writer"] = id_;
@@ -175,7 +218,7 @@ bool Hub::write(const Variable &v, JsonVariantConst value, bool deleted) {
   return accept(d.as<JsonVariantConst>(), true);
 }
 bool Hub::accept(JsonVariantConst in, bool pending) {
-  if (!in.is<JsonObjectConst>() || !in["scope"].is<const char *>() ||
+  if (!in.is<JsonObjectConst>() || !in["scope"].isUnbound() ||
       !in["name"].is<const char *>() ||
       !in["version"]["counter"].is<const char *>() ||
       !in["version"]["writer"].is<const char *>() ||
@@ -183,18 +226,17 @@ bool Hub::accept(JsonVariantConst in, bool pending) {
     error_ = "INVALID_RECORD";
     return false;
   }
-  std::string s = in["scope"].as<std::string>(),
-              n = in["name"].as<std::string>(),
+  std::string n = in["name"].as<std::string>(),
               c = in["version"]["counter"].as<std::string>(),
               w = in["version"]["writer"].as<std::string>();
   bool deleted = in["deleted"] == true;
-  if (!protocol::name(s) || !protocol::name(n) || !protocol::version(c, w) ||
+  if (!protocol::name(n) || !protocol::version(c, w) ||
       (!deleted && (in["value"].isUnbound() ||
                     !protocol::value(in["value"], config_.maxValueBytes)))) {
     error_ = "INVALID_RECORD";
     return false;
   }
-  std::string k = protocol::token(s) + "." + protocol::token(n);
+  std::string k = protocol::token(n);
   auto old = records_.find(k);
   if (old != records_.end()) {
     auto o = old->second.data.as<JsonVariantConst>();
@@ -213,14 +255,16 @@ bool Hub::accept(JsonVariantConst in, bool pending) {
     }
   }
   JsonDocument d(&allocator_);
-  d["scope"] = s;
   d["name"] = n;
   d["version"]["counter"] = c;
   d["version"]["writer"] = w;
   d["deleted"] = deleted;
   if (!deleted)
     d["value"] = in["value"];
-  size_t bytes = protocol::json(d.as<JsonVariantConst>()).size(),
+  const std::string owned = protocol::json(d.as<JsonVariantConst>());
+  // Deserialize a const owned string to duplicate ArduinoJson static-array links.
+  if (!protocol::parse(d, owned)) { error_ = "MEMORY_FULL"; return false; }
+  size_t bytes = owned.size(),
          before = old == records_.end()
                       ? 0
                       : protocol::json(old->second.data.as<JsonVariantConst>())
@@ -239,7 +283,7 @@ bool Hub::accept(JsonVariantConst in, bool pending) {
   memory_ = memory_ - before + bytes;
   if (protocol::compare(c, clock_) > 0)
     clock_ = c;
-  emit(s, n);
+  emit(n);
   return true;
 }
 bool Hub::publish(const std::string &s, JsonVariantConst v,
@@ -249,54 +293,37 @@ bool Hub::publish(const std::string &s, JsonVariantConst v,
     transportError_ = transport_.lastError();
     return false;
   }
-  sent_++;
-  sentBytes_ += p.size();
   return true;
 }
 void Hub::receive(const std::string &s, const std::string &p,
                   const std::string &r) {
-  received_++;
-  receivedBytes_ += p.size();
   JsonDocument d(&allocator_);
   if (p.size() > config_.maxMessageBytes || !protocol::parse(d, p)) {
     error_ = d.overflowed() ? "MEMORY_FULL" : "INVALID_MESSAGE";
     return;
   }
   if (s == base_ + ".sync") {
-    std::string peer = d["instanceId"] | "";
+    if (!d["instanceId"].is<const char *>())
+      return;
+    std::string peer = d["instanceId"].as<std::string>();
     if (!protocol::version("1", peer) || peer == id_ ||
-        r.compare(0, (base_ + ".inbox.").size(), base_ + ".inbox.") != 0)
+        r.compare(0, (base_ + ".inbox.").size(), base_ + ".inbox.") != 0 ||
+        !protocol::version("1", r.substr((base_ + ".inbox.").size())))
       return;
     auto previous = syncRequests_.find(peer);
     if (previous != syncRequests_.end() &&
         uint32_t(millis() - previous->second) < config_.peerTimeout)
       return;
     if (previous == syncRequests_.end() &&
-        syncRequests_.size() >= config_.maxInstances)
+        syncRequests_.size() >= 32)
       syncRequests_.erase(syncRequests_.begin());
     syncRequests_[peer] = millis();
-    if (!snapshots_.count(peer) && snapshots_.size() >= config_.maxInstances)
+    if (!snapshots_.count(peer) && snapshots_.size() >= 32)
       return;
     snapshots_.emplace(peer, Snapshot{r, ""});
-  } else if (s.compare(0, (base_ + ".health.").size(), base_ + ".health.") ==
-             0) {
-    std::string peer = s.substr((base_ + ".health.").size());
-    uint32_t interval = d["interval"] | 0u;
-    JsonDocument validated(&allocator_);
-    if (!protocol::status(d["status"], peer, validated) || !interval ||
-        interval > 2147483647 || measureJson(d["status"]) > 2048)
-      return;
-    if (!reports_.count(peer) && reports_.size() >= config_.maxInstances)
-      reports_.erase(reports_.begin());
-    auto &row = reports_[peer];
-    validated.shrinkToFit();
-    row.data = std::move(validated);
-    row.seen = millis();
-    row.interval = interval;
   } else {
-    const std::string expected = base_ + ".updates." +
-                                 protocol::token(d["scope"] | "") + "." +
-                                 protocol::token(d["name"] | "");
+    const std::string expected = protocol::token(namespaceName()) + "." +
+                                 protocol::token(d["name"].as<std::string>());
     if (s != expected && s != base_ + ".inbox." + id_) {
       error_ = "INVALID_SUBJECT";
       return;
@@ -305,12 +332,17 @@ void Hub::receive(const std::string &s, const std::string &p,
   }
 }
 void Hub::loop() {
-  if (!open_ || paused_)
+  if (!open_) return;
+  if (paused_) {
+    auto messaging=messaging_;if(messaging)messaging->loop();
+    if (draining_) { auto callback=std::exchange(drainHandler_, {});close();if(callback)callback("DISCONNECTED"); }
     return;
-  if (discovery_) {
+  }
+  if (discovery_ && !draining_) {
     std::string found = discovery_->poll(connected());
-    if (!found.empty() && found != server_)
+    if (!found.empty() && found != server_) {
       connectTo(found);
+    }
   }
   if (server_.empty())
     return;
@@ -322,6 +354,10 @@ void Hub::loop() {
     return;
   bool now = transport_.connected();
   if (!now) {
+    if (messaging_) messaging_->loop();
+    if (draining_) {auto callback=std::exchange(drainHandler_, {});close();if(callback)callback("DISCONNECTED");return;}
+    stateReceipt_ = subscriptionReceipt_ = 0;
+    stateSent_.clear();
     snapshots_.clear();
     if (wasConnected_)
       transportError_ = transport_.lastError();
@@ -329,38 +365,44 @@ void Hub::loop() {
     return;
   }
   if (!wasConnected_) {
-    if (!transport_.subscribe(base_ + ".updates.>") ||
-        !transport_.subscribe(base_ + ".sync") ||
-        !transport_.subscribe(base_ + ".health.*") ||
-        !transport_.subscribe(base_ + ".inbox." + id_) || !transport_.flush()) {
-      if (!open_ || paused_)
-        return;
-      transportError_ = transport_.lastError();
-      transport_.end();
-      connectTo(server_);
+    if (!subscriptionReceipt_) {
+      if (!transport_.subscribe(protocol::token(namespaceName()) + ".*") ||
+          !transport_.subscribe(base_ + ".sync") ||
+          !transport_.subscribe(base_ + ".inbox." + id_)) {
+        transportError_ = transport_.lastError();
+        connectTo(server_); return;
+      }
+      subscriptionReceipt_ = transport_.beginFlush();
+      subscriptionDeadline_ = millis() + 5000;
       return;
     }
-    if (generation != generation_ || !open_ || paused_ ||
-        !transport_.connected())
+    if (!transport_.flushComplete(subscriptionReceipt_)) {
+      if (int32_t(millis() - subscriptionDeadline_) >= 0) {
+        transportError_ = "Subscription PONG timed out"; connectTo(server_);
+      }
       return;
+    }
+    subscriptionReceipt_ = 0;
     transportError_.clear();
     wasConnected_ = true;
-    if (everConnected_)
-      reconnects_++;
-    everConnected_ = true;
     for (auto &row : records_)
       row.second.pending = true;
     requestSync();
     report();
   }
-  bool pending = false;
-  for (auto &row : records_)
-    if (row.second.pending) {
-      pending = true;
-      break;
+  progressPending();
+  auto messaging = messaging_;
+  if (messaging) messaging->loop();
+  if (generation != generation_ || !open_) return;
+  if (draining_ && (messaging->drained() || int32_t(millis() - drainDeadline_) >= 0)) {
+    std::string error = int32_t(millis() - drainDeadline_) >= 0 ? "DRAIN_TIMEOUT" : messaging->drainError();
+    bool pending = stateReceipt_ != 0;
+    for (auto& row : records_) pending = pending || row.second.pending;
+    if (!error.empty() || !pending) {
+      auto callback = std::exchange(drainHandler_, {});
+      close(); if (callback) callback(error); return;
     }
-  if (pending)
-    flushPending(5000, 1);
+  }
   if (generation != generation_ || !connected())
     return;
   sendSnapshots();
@@ -395,7 +437,37 @@ void Hub::sendSnapshots() {
     --budget;
   }
 }
+void Hub::progressPending() {
+  if (stateReceipt_) {
+    if (!transport_.flushComplete(stateReceipt_)) {
+      if (int32_t(millis() - stateDeadline_) >= 0) {
+        transportError_ = "State PONG timed out";
+        stateReceipt_ = 0; stateSent_.clear();
+        connectTo(server_);
+      }
+      return;
+    }
+    for (auto& item : stateSent_) {
+      auto row=records_.find(item.first);
+      if(row!=records_.end() && protocol::json(row->second.data["version"])==item.second) row->second.pending=false;
+    }
+    stateSent_.clear();stateReceipt_=0;transportError_.clear();
+  }
+  for(auto& row:records_) {
+    if(!row.second.pending) continue;
+    if(!publish(protocol::token(namespaceName())+"."+row.first,row.second.data.as<JsonVariantConst>())) return;
+    stateSent_.push_back({row.first,protocol::json(row.second.data["version"])});
+    if(stateSent_.size()>=8) break;
+  }
+  if(!stateSent_.empty()){stateReceipt_=transport_.beginFlush();stateDeadline_=millis()+5000;}
+}
+bool Hub::drain(DrainHandler callback,uint32_t timeout) {
+  if(!messaging_ || !open_ || draining_ || !timeout || timeout>2147483647) {error_="INVALID_OPTIONS";return false;}
+  if(!messaging_->drain({},timeout))return false;
+  draining_=true;drainDeadline_=millis()+timeout;drainHandler_=std::move(callback);return true;
+}
 bool Hub::flush(uint32_t timeout) {
+  if (messaging_ && messaging_->inHandler()) { error_ = "DRAIN_IN_HANDLER"; return false; }
   return flushPending(timeout, SIZE_MAX);
 }
 bool Hub::flushPending(uint32_t timeout, size_t maxBatches) {
@@ -420,7 +492,7 @@ bool Hub::flushPending(uint32_t timeout, size_t maxBatches) {
         transportError_ = "Flush timed out";
         return false;
       }
-      if (!publish(base_ + ".updates." + row->first,
+      if (!publish(protocol::token(namespaceName()) + "." + row->first,
                    row->second.data.as<JsonVariantConst>()))
         return false;
       sent.push_back({row->first, protocol::json(row->second.data["version"])});
@@ -450,31 +522,34 @@ bool Hub::flushPending(uint32_t timeout, size_t maxBatches) {
   }
   return true;
 }
-JsonDocument Hub::status() const {
+JsonDocument Hub::healthStatus() const {
   JsonDocument d;
   d["instanceId"] = id_;
-  d["name"] = config_.name;
+  d["namespace"] = namespaceName();
   d["sdk"] = "arduino";
   d["version"] = VERSION;
-  d["runtime"] = "esp32-arduino";
-  d["uptimeMs"] = uint32_t(millis() - started_);
   d["connection"] = !open_            ? "closed"
                     : connected()     ? "connected"
                     : server_.empty() ? "connecting"
                                       : "offline";
-  d["server"] = server_;
-  d["health"] = error_.empty() && transportError_.empty() && connected()
+  const std::string messageError = messaging_ ? messaging_->error() : "";
+  d["health"] = error_.empty() && transportError_.empty() && messageError.empty() && connected()
                     ? "ok"
                     : "warning";
   // Keep transport diagnostics visible to peers and serial test tooling.
-  if (!transportError_.empty() || !error_.empty()) {
+  if (!transportError_.empty() || !error_.empty() || !messageError.empty()) {
     d["currentError"]["code"] =
-        transportError_.empty() ? error_ : "TRANSPORT_ERROR";
+        !transportError_.empty() ? "TRANSPORT_ERROR" : !messageError.empty() ? messageError : error_;
     d["currentError"]["message"] = lastError().substr(0, 240);
     d["currentError"]["at"] = static_cast<uint64_t>(time(nullptr)) * 1000;
-  } else {
-    d["currentError"] = nullptr;
   }
+  return d;
+}
+JsonDocument Hub::status() const {
+  auto d=healthStatus();
+  d["runtime"]="esp32-arduino";
+  d["uptimeMs"]=uint32_t(millis()-started_);
+  d["server"]=server_;
   size_t pending = 0, bytes = 0;
   for (auto &r : records_)
     if (r.second.pending) {
@@ -484,33 +559,22 @@ JsonDocument Hub::status() const {
   d["pendingVariables"] = pending;
   d["pendingBytes"] = bytes;
   d["variables"] = records_.size();
-  d["subscriptions"] = connected() ? 4 : 0;
-  d["reconnects"] = reconnects_;
-  d["sentMessages"] = sent_;
-  d["receivedMessages"] = received_;
-  d["sentBytes"] = sentBytes_;
-  d["receivedBytes"] = receivedBytes_;
+  d["subscriptions"] = connected() ? 3 : 0;
+  if (messaging_) {
+    auto m=messaging_->status(); auto o=d["messaging"].to<JsonObject>();
+    o["phase"]=!open_?"closed":draining_?"draining":connected()?"active":"offline";
+    o["subscriptions"]=m.subscriptions;o["pendingRequests"]=m.pendingRequests;
+    o["pendingMessages"]=m.pendingMessages;o["pendingBytes"]=m.pendingBytes;
+    o["inFlightHandlers"]=m.inFlightHandlers;o["droppedMessages"]=m.droppedMessages;
+  }
   return d;
 }
 void Hub::report() {
-  auto s = status();
+  auto s = healthStatus();
   JsonDocument d;
   d["status"] = s;
   d["interval"] = config_.healthInterval;
-  publish(base_ + ".health." + id_, d.as<JsonVariantConst>());
+  if (measureJson(s) <= 2048) publish(base_ + ".health." + id_, d.as<JsonVariantConst>());
   lastHealth_ = millis();
-}
-JsonDocument Hub::instances() const {
-  JsonDocument d;
-  auto a = d.to<JsonArray>();
-  for (auto &r : reports_) {
-    auto o = a.add<JsonObject>();
-    o.set(r.second.data.as<JsonObjectConst>());
-    bool fresh =
-        uint32_t(millis() - r.second.seen) < uint64_t(r.second.interval) * 3;
-    o["fresh"] = fresh;
-    o["online"] = connected() ? (fresh ? "online" : "offline") : "unknown";
-  }
-  return d;
 }
 } // namespace kinopio
